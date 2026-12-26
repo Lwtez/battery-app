@@ -5,6 +5,7 @@
 #include <process.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 
 #include "tray.h"
 
@@ -20,10 +21,9 @@
 
 typedef struct
 {
-    const BatteryProtocol *protocol;
+    BatteryReading reading;
     BOOL active;
     BOOL seen;
-    int battery;
 } TrayDevice;
 
 typedef struct
@@ -37,6 +37,8 @@ typedef enum
 {
     ICON_MOUSE,
     ICON_HEADSET,
+    ICON_KEYBOARD,
+    ICON_CONTROLLER,
     ICON_GENERIC
 } DeviceIconKind;
 
@@ -190,15 +192,57 @@ static BOOL generic_shape(double x, double y)
            (x >= 27.0 && x <= 30.0 && y >= 12.0 && y <= 20.0);
 }
 
-static DeviceIconKind get_icon_kind(const BatteryProtocol *protocol)
+static BOOL keyboard_shape(double x, double y)
 {
-    if (protocol == &PROTOCOL_X3)
-        return ICON_MOUSE;
+    BOOL outer = inside_rounded_rect(x, y, 1.5, 6.5, 30.5, 25.5, 3.0);
+    BOOL inner = inside_rounded_rect(x, y, 3.5, 8.5, 28.5, 23.5, 1.0);
 
-    if (protocol == &PROTOCOL_HS5)
-        return ICON_HEADSET;
+    if (outer && !inner)
+        return TRUE;
 
-    return ICON_GENERIC;
+    for (int row = 0; row < 2; row++)
+    {
+        for (int column = 0; column < 5; column++)
+        {
+            double left = 5.2 + column * 4.5;
+            double top = 10.1 + row * 4.4;
+
+            if (inside_rounded_rect(x, y, left, top,
+                                    left + 2.8, top + 2.6, 0.4))
+            {
+                return TRUE;
+            }
+        }
+    }
+
+    return inside_rounded_rect(x, y, 10.0, 20.0, 22.0, 22.0, 0.7);
+}
+
+static BOOL controller_shape(double x, double y)
+{
+    BOOL outer = inside_rounded_rect(x, y, 2.0, 8.0, 30.0, 26.0, 7.0);
+    BOOL inner = inside_rounded_rect(x, y, 4.0, 10.0, 28.0, 24.0, 5.0);
+
+    if (outer && !inner)
+        return TRUE;
+
+    BOOL cross = (x >= 8.5 && x <= 10.5 && y >= 12.5 && y <= 21.5) ||
+                 (x >= 5.0 && x <= 14.0 && y >= 16.0 && y <= 18.0);
+
+    return cross || inside_ellipse(x, y, 21.0, 14.0, 1.7, 1.7) ||
+           inside_ellipse(x, y, 25.0, 19.0, 1.7, 1.7);
+}
+
+static DeviceIconKind get_icon_kind(BatteryDeviceKind kind)
+{
+    switch (kind)
+    {
+        case BATTERY_MOUSE: return ICON_MOUSE;
+        case BATTERY_HEADSET: return ICON_HEADSET;
+        case BATTERY_KEYBOARD: return ICON_KEYBOARD;
+        case BATTERY_CONTROLLER: return ICON_CONTROLLER;
+        default: return ICON_GENERIC;
+    }
 }
 
 static BOOL device_shape(DeviceIconKind kind, double x, double y)
@@ -209,6 +253,10 @@ static BOOL device_shape(DeviceIconKind kind, double x, double y)
             return mouse_shape(x, y);
         case ICON_HEADSET:
             return headset_shape(x, y);
+        case ICON_KEYBOARD:
+            return keyboard_shape(x, y);
+        case ICON_CONTROLLER:
+            return controller_shape(x, y);
         default:
             return generic_shape(x, y);
     }
@@ -260,8 +308,8 @@ static void draw_pictogram(
 
 static void format_reading(const TrayDevice *device, WCHAR *text, size_t count)
 {
-    if (device->battery >= 0 && device->battery <= 100)
-        swprintf(text, count, L"%d%%", device->battery);
+    if (device->reading.battery >= 0 && device->reading.battery <= 100)
+        swprintf(text, count, L"%d%%", device->reading.battery);
     else
         swprintf(text, count, L"--");
 }
@@ -542,7 +590,7 @@ static BOOL render_widget(const TaskbarLayout *layout)
                 iconPositions[i],
                 (height - iconSize) / 2,
                 iconSize,
-                get_icon_kind(devices[i].protocol)
+                get_icon_kind(devices[i].reading.kind)
             );
         }
     }
@@ -613,7 +661,7 @@ static void update_fallback_icon(void)
     icon.uID = FALLBACK_ICON_ID;
     icon.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     icon.uCallbackMessage = WM_TRAY_ICON;
-    icon.hIcon = LoadIconW(NULL, IDI_INFORMATION);
+    icon.hIcon = LoadIcon(NULL, IDI_INFORMATION);
 
     size_t used = 0;
 
@@ -622,13 +670,7 @@ static void update_fallback_icon(void)
         if (!devices[i].active)
             continue;
 
-        WCHAR name[64] = {0};
         WCHAR reading[8] = {0};
-
-        MultiByteToWideChar(
-            CP_UTF8, 0, devices[i].protocol->name, -1,
-            name, ARRAYSIZE(name)
-        );
 
         format_reading(&devices[i], reading, ARRAYSIZE(reading));
 
@@ -639,7 +681,7 @@ static void update_fallback_icon(void)
                 ARRAYSIZE(icon.szTip) - used,
                 L"%ls%ls: %ls",
                 used > 0 ? L"\n" : L"",
-                name, reading
+                devices[i].reading.name, reading
             );
 
             if (written < 0)
@@ -727,14 +769,18 @@ static void refresh_widget(BOOL force)
     }
 }
 
-void tray_publish(
-    const BatteryProtocol *protocol,
-    int battery)
+void tray_publish(const BatteryReading *reading)
 {
-    PostMessageW(
-        trayWindow, WM_BATTERY,
-        (WPARAM)protocol, (LPARAM)battery
-    );
+    // The window receives an owned copy, never a pointer to a worker's stack.
+    BatteryReading *copy = malloc(sizeof(*copy));
+
+    if (copy == NULL)
+        return;
+
+    *copy = *reading;
+
+    if (!PostMessageW(trayWindow, WM_BATTERY, 0, (LPARAM)copy))
+        free(copy);
 }
 
 void tray_begin_cycle(void)
@@ -758,6 +804,12 @@ static void close_worker(void)
         CloseHandle(worker);
         worker = NULL;
     }
+
+    // Free unread messages once the worker can no longer publish more readings.
+    MSG pending;
+
+    while (PeekMessageW(&pending, trayWindow, WM_BATTERY, WM_BATTERY, PM_REMOVE))
+        free((void *)pending.lParam);
 }
 
 static void show_context_menu(HWND hwnd)
@@ -815,22 +867,34 @@ static LRESULT CALLBACK window_proc(
 
         case WM_BATTERY:
         {
-            const BatteryProtocol *protocol =
-                (const BatteryProtocol *)wParam;
+            BatteryReading *reading = (BatteryReading *)lParam;
+            UINT slot = MAX_DEVICES;
+            UINT freeSlot = MAX_DEVICES;
 
             for (UINT i = 0; i < MAX_DEVICES; i++)
             {
-                if (devices[i].protocol == protocol ||
-                    devices[i].protocol == NULL)
+                if (wcscmp(devices[i].reading.instanceId,
+                           reading->instanceId) == 0)
                 {
-                    devices[i].protocol = protocol;
-                    devices[i].active = TRUE;
-                    devices[i].seen = TRUE;
-                    devices[i].battery = (int)lParam;
+                    slot = i;
                     break;
                 }
+
+                if (!devices[i].active && freeSlot == MAX_DEVICES)
+                    freeSlot = i;
             }
 
+            if (slot == MAX_DEVICES)
+                slot = freeSlot;
+
+            if (slot != MAX_DEVICES)
+            {
+                devices[slot].reading = *reading;
+                devices[slot].active = TRUE;
+                devices[slot].seen = TRUE;
+            }
+
+            free(reading);
             return 0;
         }
 
@@ -893,6 +957,7 @@ static LRESULT CALLBACK window_proc(
         case WM_DESTROY:
         {
             KillTimer(hwnd, LAYOUT_TIMER);
+            close_worker();
             remove_fallback_icon();
             PostQuitMessage(0);
             return 0;
@@ -980,4 +1045,5 @@ int tray_run(void)
 
     return result == -1 ? 1 : 0;
 }
+
 
